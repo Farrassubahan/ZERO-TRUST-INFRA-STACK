@@ -1,0 +1,15 @@
+# Dockerfile.go
+FROM golang:1.22-alpine AS builder
+WORKDIR /app
+COPY . .
+RUN go mod download || true
+RUN CGO_ENABLED=0 GOOS=linux go build -o /app/main .
+
+FROM alpine:3.20
+RUN adduser -D -u 1000 appuser
+WORKDIR /home/appuser
+COPY --from=builder /app/main /home/appuser/main
+USER appuser
+ENV APP_PORT=8080
+EXPOSE 8080
+CMD ["./main"]

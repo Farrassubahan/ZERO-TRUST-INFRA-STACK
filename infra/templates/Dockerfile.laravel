@@ -1,0 +1,16 @@
+# Dockerfile.laravel
+FROM php:8.2-fpm-alpine AS builder
+WORKDIR /var/www/html
+RUN apk add --no-cache nginx libpng-dev libzip-dev oniguruma-dev curl zip unzip
+COPY . .
+RUN curl -sS https://getcomposer.org/installer | php -- --install-dir=/usr/local/bin --filename=composer
+RUN composer install --no-dev --optimize-autoloader --no-interaction || true
+
+FROM php:8.2-fpm-alpine
+RUN adduser -D -u 1000 appuser
+WORKDIR /var/www/html
+COPY --from=builder --chown=appuser:appuser /var/www/html /var/www/html
+USER appuser
+ENV APP_PORT=8000
+EXPOSE 8000
+CMD ["php", "artisan", "serve", "--host=0.0.0.0", "--port=8000"]
