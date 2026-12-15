@@ -1,0 +1,268 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+CONFIG_PATH="$HOME/.zt-infra-path"
+
+get_infra_dir() {
+    if [ -f "$CONFIG_PATH" ]; then
+        cat "$CONFIG_PATH"
+        return 0
+    fi
+    local script_path
+    script_path="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+    if [ -f "$script_path/../docker-compose.yml" ]; then
+        (cd "$script_path/.." && pwd)
+        return 0
+    fi
+    echo "Error: Infrastructure path not configured. Run 'make install-cli' inside zero-trust-infra-stack." >&2
+    exit 1
+}
+
+get_tunnel_url() {
+    docker logs zt-cloudflared 2>&1 | grep -oE "https://[a-zA-Z0-9.-]+\.trycloudflare\.com" | tail -n 1 || true
+}
+
+get_dockerfile_port() {
+    local df="$1"
+    local p=""
+    p=$(grep -iE '^[[:space:]]*EXPOSE[[:space:]]+[0-9]+' "$df" | head -n 1 | grep -oE '[0-9]+' | head -n 1 || true)
+    if [ -z "$p" ]; then
+        p=$(grep -iE '^[[:space:]]*ENV[[:space:]]+APP_PORT[[:space:]=]+[0-9]+' "$df" | head -n 1 | grep -oE '[0-9]+' | head -n 1 || true)
+    fi
+    echo "$p"
+}
+
+cmd_help() {
+    cat <<EOF
+Zero-Trust Infrastructure Stack CLI (zt-deploy)
+
+Deploy & manage apps (run from inside your app folder, or anywhere for list/logs/remove):
+  zt-deploy deploy --name <app> [--port <p>]   Build & deploy current folder (--port auto-detected if omitted)
+  zt-deploy list                               Show deployed apps, status, and full public URLs
+  zt-deploy logs [app]                         Stream logs for <app>, or core infra if omitted
+  zt-deploy remove <app>                       Stop container and remove Nginx route
+
+Infrastructure commands (work from any folder):
+  zt-deploy up                                 Start core infrastructure services
+  zt-deploy down                               Stop core infrastructure services
+  zt-deploy tunnel-url                         Show active Cloudflare Tunnel & Grafana URLs
+  zt-deploy health                             Run core health checks
+  zt-deploy backup                             Backup PostgreSQL database
+EOF
+}
+
+cmd_up() {
+    local infra_dir; infra_dir=$(get_infra_dir)
+    if [ ! -f "$infra_dir/.env" ] && [ -f "$infra_dir/.env.example" ]; then
+        cp "$infra_dir/.env.example" "$infra_dir/.env"
+        echo "[*] Created .env from .env.example in $infra_dir"
+    fi
+    docker compose -f "$infra_dir/docker-compose.yml" --project-directory "$infra_dir" up -d
+    echo "[+] Core infrastructure up and running."
+    sleep 2
+    local url; url=$(get_tunnel_url)
+    if [ -n "$url" ]; then
+        echo "[+] Public Gateway URL : $url/"
+        echo "[+] Grafana Monitoring : $url/monitor/"
+    else
+        echo "[!] Tunnel URL not ready yet. Run 'zt-deploy tunnel-url' in a few seconds."
+    fi
+}
+
+cmd_down() {
+    local infra_dir; infra_dir=$(get_infra_dir)
+    docker compose -f "$infra_dir/docker-compose.yml" --project-directory "$infra_dir" down
+    echo "[+] Infrastructure stopped."
+}
+
+cmd_tunnel_url() {
+    local url; url=$(get_tunnel_url)
+    if [ -n "$url" ]; then
+        echo "[+] Active Cloudflare Tunnel URL:"
+        echo "    Gateway : $url/"
+        echo "    Health  : $url/health"
+        echo "    Grafana : $url/monitor/"
+    else
+        echo "[!] Tunnel URL not yet available. Ensure infrastructure is running ('zt-deploy up')." >&2
+        exit 1
+    fi
+}
+
+cmd_health() {
+    local infra_dir; infra_dir=$(get_infra_dir)
+    bash "$infra_dir/infra/scripts/healthcheck.sh"
+}
+
+cmd_backup() {
+    local infra_dir; infra_dir=$(get_infra_dir)
+    (cd "$infra_dir" && bash "$infra_dir/infra/scripts/backup-db.sh")
+}
+
+cmd_deploy() {
+    local name=""
+    local port=""
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --name) name="${2:-}"; shift 2 ;;
+            --name=*) name="${1#--name=}"; shift ;;
+            --port) port="${2:-}"; shift 2 ;;
+            --port=*) port="${1#--port=}"; shift ;;
+            *) echo "Unknown option: $1" >&2; exit 1 ;;
+        esac
+    done
+    [[ -z "$name" ]] && { echo "Error: --name is required." >&2; exit 1; }
+    if ! [[ "$name" =~ ^[a-zA-Z0-9][a-zA-Z0-9_-]*$ ]]; then
+        echo "Error: Invalid app name '$name'. Use only letters, numbers, '-' and '_'." >&2
+        exit 1
+    fi
+
+    local infra_dir; infra_dir=$(get_infra_dir)
+    local work_dir; work_dir=$(pwd)
+    if [ "$work_dir" = "$infra_dir" ]; then
+        echo "Error: You are inside the infrastructure folder ($infra_dir). Please cd into your app folder first." >&2
+        exit 1
+    fi
+
+    if [ "$(docker inspect -f '{{.State.Running}}' zt-nginx 2>/dev/null || echo "false")" != "true" ]; then
+        echo "Error: Core infrastructure (zt-nginx) is not running. Run 'zt-deploy up' first." >&2
+        exit 1
+    fi
+
+    local detected_port=""
+    if [ ! -f "Dockerfile" ]; then
+        if [ -f "go.mod" ]; then
+            cp "$infra_dir/infra/templates/Dockerfile.go" ./Dockerfile
+            detected_port="8080"
+        elif [ -f "composer.json" ]; then
+            cp "$infra_dir/infra/templates/Dockerfile.laravel" ./Dockerfile
+            detected_port="8000"
+        elif [ -f "package.json" ]; then
+            cp "$infra_dir/infra/templates/Dockerfile.node" ./Dockerfile
+            detected_port="3000"
+        elif [ -f "index.html" ]; then
+            cp "$infra_dir/infra/templates/Dockerfile.static" ./Dockerfile
+            detected_port="8080"
+        else
+            echo "Error: No Dockerfile or supported tech stack marker found in $work_dir." >&2
+            exit 1
+        fi
+    else
+        detected_port=$(get_dockerfile_port "./Dockerfile")
+    fi
+
+    if [ -z "$port" ]; then
+        if [ -n "$detected_port" ]; then
+            port="$detected_port"
+            echo "[*] Auto-detected container port: $port"
+        else
+            echo "Error: Could not auto-detect port. Please pass --port <port>." >&2
+            exit 1
+        fi
+    fi
+
+    docker build -t "zt-app-$name:latest" .
+    docker rm -f "zt-app-$name" 2>/dev/null || true
+
+    local internal_net
+    internal_net=$(docker inspect -f '{{range $k, $v := .NetworkSettings.Networks}}{{$k}}{{"\n"}}{{end}}' zt-nginx 2>/dev/null | grep 'internal_net$' | head -n 1 || true)
+    if [ -z "$internal_net" ]; then
+        internal_net=$(docker network ls --format '{{.Name}}' | grep 'internal_net$' | head -n 1 || true)
+    fi
+    [[ -z "$internal_net" ]] && { echo "Error: Could not find internal_net network." >&2; exit 1; }
+
+    docker run -d --name "zt-app-$name" --network "$internal_net" --restart unless-stopped \
+        --memory="256m" --cpus="0.5" \
+        --label "zt.managed=true" --label "zt.app.name=$name" --label "zt.app.port=$port" \
+        "zt-app-$name:latest"
+
+    local app_conf_file="$infra_dir/infra/nginx/conf.d/apps/$name.conf"
+    mkdir -p "$(dirname "$app_conf_file")"
+    local upstream_var="${name//-/_}"
+
+    cat <<EOF > "$app_conf_file"
+location = /apps/$name {
+    absolute_redirect off;
+    return 301 /apps/$name/;
+}
+
+location /apps/$name/ {
+    limit_req zone=api_limit burst=20 nodelay;
+    limit_conn conn_limit 15;
+    set \$upstream_${upstream_var} http://zt-app-$name:$port;
+    rewrite ^/apps/$name/(.*)\$ /\$1 break;
+    proxy_pass \$upstream_${upstream_var};
+    proxy_http_version 1.1;
+    proxy_set_header Host \$host;
+    proxy_set_header X-Real-IP \$remote_addr;
+    proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto \$scheme;
+    proxy_set_header Upgrade \$http_upgrade;
+    proxy_set_header Connection "upgrade";
+}
+EOF
+
+    if ! docker exec zt-nginx nginx -t >/dev/null 2>&1; then
+        docker exec zt-nginx nginx -t || true
+        rm -f "$app_conf_file"
+        exit 1
+    fi
+
+    docker exec zt-nginx nginx -s reload
+    local tunnel_url; tunnel_url=$(get_tunnel_url)
+    echo "[✔] Deployed '$name' successfully!"
+    echo "    Route      : /apps/$name/"
+    if [ -n "$tunnel_url" ]; then
+        echo "    Public URL : $tunnel_url/apps/$name/"
+    fi
+}
+
+cmd_list() {
+    local tunnel_url; tunnel_url=$(get_tunnel_url)
+    echo "Public Base URL    : ${tunnel_url:-"(not available yet)"}"
+    if [ -n "$tunnel_url" ]; then
+        echo "Grafana Monitoring : $tunnel_url/monitor/"
+    fi
+    echo ""
+    echo "Managed Applications:"
+    docker ps -a --filter "label=zt.managed=true" --format '{{.Label "zt.app.name"}}|{{.Label "zt.app.port"}}|{{.Status}}' | while IFS='|' read -r name port status; do
+        [ -z "$name" ] && continue
+        if [ -n "$tunnel_url" ]; then
+            echo "  - $name | Port: $port | Status: $status | URL: $tunnel_url/apps/$name/"
+        else
+            echo "  - $name | Port: $port | Status: $status | URL: /apps/$name/"
+        fi
+    done
+}
+
+cmd_logs() {
+    if [ -n "${1:-}" ]; then
+        docker logs -f --tail=100 "zt-app-$1"
+    else
+        local infra_dir; infra_dir=$(get_infra_dir)
+        docker compose -f "$infra_dir/docker-compose.yml" --project-directory "$infra_dir" logs -f --tail=100
+    fi
+}
+
+cmd_remove() {
+    [[ -z "${1:-}" ]] && { echo "Error: Application name required." >&2; exit 1; }
+    local infra_dir; infra_dir=$(get_infra_dir)
+    docker rm -f "zt-app-$1" 2>/dev/null || true
+    rm -f "$infra_dir/infra/nginx/conf.d/apps/$1.conf"
+    docker exec zt-nginx nginx -s reload 2>/dev/null || true
+    echo "[✔] Removed $1 successfully."
+}
+
+subcmd="${1:-}"; shift || true
+case "$subcmd" in
+    up) cmd_up ;;
+    down) cmd_down ;;
+    tunnel-url|url) cmd_tunnel_url ;;
+    health) cmd_health ;;
+    backup) cmd_backup ;;
+    deploy) cmd_deploy "$@" ;;
+    --name|--name=*) cmd_deploy "$subcmd" "$@" ;;
+    list|ls|urls|status) cmd_list ;;
+    logs) cmd_logs "$@" ;;
+    remove|rm) cmd_remove "$@" ;;
+    *) cmd_help ;;
+esac
