@@ -1,0 +1,9 @@
+# Pengecualian file sensitif, data volume, dan rute dinamis lokal
+.env
+backups/
+infra/nginx/conf.d/apps/*.conf
+!infra/nginx/conf.d/apps/.gitkeep
+infra/grafana/data/
+infra/prometheus/data/
+*.log
+.DS_Store
